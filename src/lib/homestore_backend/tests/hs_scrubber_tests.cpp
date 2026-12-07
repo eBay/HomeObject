@@ -1022,6 +1022,47 @@ TEST_F(HomeObjectFixture, AddRemovePGScrubTest) {
     LOGINFO("PG deleted, scrub superblock correctly cleaned up");
 }
 
+// Test that lookup and scrub submission backfill a missing superblock for an existing PG.
+TEST_F(HomeObjectFixture, GetAndSubmitScrubWithMissingSuperblkTest) {
+    const pg_id_t pg_id = 1;
+    create_pg(pg_id);
+    auto scrub_mgr = _obj_inst->scrub_manager();
+
+    run_on_pg_leader(pg_id, [&]() {
+        // Simulate a missing scrub superblock while leaving the PG alive.
+        scrub_mgr->remove_pg(pg_id);
+
+        auto sb = scrub_mgr->get_scrub_superblk(pg_id);
+        ASSERT_TRUE(sb.has_value()) << "Lookup should recreate a missing superblock for a live PG";
+
+        scrub_mgr->remove_pg(pg_id);
+        auto report = submit_scrub_with_retry(pg_id, false /* is_deep */);
+        ASSERT_NE(report, nullptr) << "Scrub submission should recreate a missing superblock for a live PG";
+
+        sb = scrub_mgr->get_scrub_superblk(pg_id);
+        EXPECT_TRUE(sb.has_value()) << "Scrub superblock should be recreated for a live PG";
+    });
+
+    g_helper->sync();
+}
+
+// Verify the startup backfill still handles pre-existing PGs without a scrub superblock.
+TEST_F(HomeObjectFixture, AddMissingPgScrubSuperblksTest) {
+    const pg_id_t pg_id = 1;
+    create_pg(pg_id);
+    auto scrub_mgr = _obj_inst->scrub_manager();
+
+    run_on_pg_leader(pg_id, [&]() {
+        scrub_mgr->remove_pg(pg_id);
+        scrub_mgr->add_missing_pg_scrub_superblks();
+
+        auto sb = scrub_mgr->get_scrub_superblk(pg_id);
+        EXPECT_TRUE(sb.has_value()) << "Startup backfill should restore a scrub superblock for a live PG";
+    });
+
+    g_helper->sync();
+}
+
 // Test local scrub methods
 TEST_F(HomeObjectFixture, LocalScrubMethodsTest) {
     const pg_id_t pg_id = 1;
