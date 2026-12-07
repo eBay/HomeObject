@@ -1,6 +1,6 @@
 # Blob Operation Log Analysis
 
-**Log mode:**
+**Baseline log mode:**
 
 ```
 base:debug,cm_client:debug,pg_svc:info,shard_svc:info,data_svc:info,homeobject:info,blobmgr:debug,shardmgr:debug,wbcache:info,btree:info,nuraft_mesg:info,replication:trace,logstore:info
@@ -40,6 +40,13 @@ Prefix length: ~80 bytes.
 
 ## PUT Blob
 
+The tables use the baseline module thresholds above. The level-only rollout targets
+`replication:debug` and leaves `blobmgr:debug` in place. In HomeStore, the non-empty
+follower `Received ... append entries` batch log is the only TRACE site in these PUT
+tables to promote to DEBUG. The leader `repl_key ... header size` and follower
+`in follower_create_req` logs are to move to TRACE. `PushData received`, `Data write
+completed`, and `Commit rreq` stay at DEBUG as separate events.
+
 ### Leader Path
 
 Call chain: `_put_blob` → `async_alloc_write` → `push_data_to_all_followers` (×N
@@ -52,7 +59,7 @@ followers) → `propose_to_raft` → `pre_commit_ext` → `commit_ext` → `hand
 | 3  | `raft_state_machine.cpp` | 37   | `replication` | TRACE | `Raft Channel: propose journal_entry=[{}]`                                              | ~270 B    |
 | 4  | `raft_repl_dev.cpp`      | 1117 | `replication` | DEBUG | `Data Channel: Pushing data to follower {}, rreq=[{}]` (×2 for 3-node)                  | ~250 B ×2 |
 | 5  | `raft_repl_dev.cpp`      | 1133 | `replication` | DEBUG | `Data Channel: Data push completed for rreq=[{}]`                                       | ~220 B    |
-| 6  | `hs_blob_manager.cpp`    | 553  | `blobmgr`     | DEBUG | `[traceID=…] Picked p_chunk_id={}, reserved_blks={}`                                    | ~220 B    |
+| 6  | `hs_blob_manager.cpp`    | 553  | `blobmgr`     | TRACE | `[traceID=…] Picked p_chunk_id={}, reserved_blks={}`                                    | ~220 B    |
 | 7  | `raft_state_machine.cpp` | 211  | `replication` | TRACE | `Precommit rreq=[{}]`                                                                   | ~200 B    |
 | 8  | `raft_state_machine.cpp` | 227  | `replication` | TRACE | `Raft channel: Received Commit message rreq=[{}]`                                       | ~220 B    |
 | 9  | `raft_repl_dev.cpp`      | 1712 | `replication` | DEBUG | `Raft channel: Commit rreq=[{}]`                                                        | ~210 B    |
@@ -67,7 +74,7 @@ followers) → `propose_to_raft` → `pre_commit_ext` → `commit_ext` → `hand
 - `replication_state_machine.cpp:26` LOGT "applying raft log commit…" — homeobject:TRACE
 - `replication_state_machine.cpp:101` LOGT "on_pre_commit…" — homeobject:TRACE
 
-**Leader total (3-node cluster, 2 followers): ~2,830 B ≈ 2.8 KB**
+**Leader total at baseline thresholds (3-node cluster, 2 followers; excludes #6): ~2,610 B ≈ 2.6 KB**
 
 ---
 
@@ -81,7 +88,7 @@ write → `on_push_data_received` → `pre_commit_ext` → `commit_ext` → `han
 |----|--------------------------|------|---------------|-------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------|
 | 1  | `raft_repl_dev.cpp`      | 2434 | `replication` | TRACE | `Raft channel: Received {} append entries on follower from leader, term {}, lsn {} ~ {}, my committed lsn {}, leader committed lsn {}`                            | ~280 B    |
 | 2  | `raft_state_machine.cpp` | 62   | `replication` | TRACE | `Raft Channel: Localizing Raft log_entry: server_id={}, term={}, journal_entry=[{}]`                                                                              | ~270 B    |
-| 3  | `hs_blob_manager.cpp`    | 553  | `blobmgr`     | DEBUG | `[traceID=…] Picked p_chunk_id={}, reserved_blks={}`                                                                                                              | ~220 B    |
+| 3  | `hs_blob_manager.cpp`    | 553  | `blobmgr`     | TRACE | `[traceID=…] Picked p_chunk_id={}, reserved_blks={}`                                                                                                              | ~220 B    |
 | 4  | `raft_repl_dev.cpp`      | 1288 | `replication` | DEBUG | `in follower_create_req: rreq={}, addr=0x{:x}`                                                                                                                    | ~200 B    |
 | 5  | `raft_repl_dev.cpp`      | 1167 | `replication` | DEBUG | `Data Channel: PushData received: time diff={} ms.`                                                                                                               | ~200 B    |
 | 6  | `raft_repl_dev.cpp`      | 1232 | `replication` | DEBUG | `Data Channel: Data write completed for rreq=[{}], time_diff_data_log_us={}, data_write_latency_us={}, total_data_write_latency_us={}, local_blkid.num_pieces={}` | ~350 B    |
@@ -90,7 +97,7 @@ write → `on_push_data_received` → `pre_commit_ext` → `commit_ext` → `han
 | 9  | `raft_repl_dev.cpp`      | 1712 | `replication` | DEBUG | `Raft channel: Commit rreq=[{}]`                                                                                                                                  | ~210 B    |
 | 10 | `raft_state_machine.cpp` | 325  | `replication` | TRACE | `Raft channel: erase lsn {}, rreq {}`                                                                                                                             | ~200 B    |
 
-**Follower total: ~2,350 B ≈ 2.4 KB**
+**Follower total at baseline thresholds (excludes #3): ~2,130 B ≈ 2.1 KB**
 
 ---
 
