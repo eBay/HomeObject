@@ -65,7 +65,7 @@ TEST_F(HomeObjectFixture, PGReplicationStatus) {
     const auto commit_lsn = pg->repl_dev_->get_last_commit_lsn();
     ASSERT_GT(commit_lsn, 0);
     const auto applied = [target = static_cast< uint64_t >(commit_lsn)](const peer_info& peer) {
-        return peer.last_applied_lsn >= target;
+        return peer.last_commit_lsn >= target;
     };
     const auto num_members = g_helper->members().size();
     const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -88,7 +88,8 @@ TEST_F(HomeObjectFixture, PGReplicationStatus) {
             const auto member =
                 std::find_if(members.begin(), members.end(), [&](const auto& m) { return m.at("id") == id; });
             ASSERT_NE(member, members.end()) << id;
-            EXPECT_EQ(member->at("last_applied_lsn"), peer.last_applied_lsn) << id;
+            EXPECT_FALSE(member->contains("last_applied_lsn")) << id;
+            EXPECT_EQ(member->at("last_append_lsn"), peer.last_append_lsn) << id;
             EXPECT_EQ(member->at("last_commit_lsn"), peer.last_commit_lsn) << id;
         }
     };

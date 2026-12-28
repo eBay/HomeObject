@@ -227,8 +227,8 @@ void HttpManager::get_pg(const Pistache::Rest::Request& request, Pistache::Http:
         nlohmann::json member_json;
         for (const auto& p : peers) {
             if (p.id_ == member.id) {
-                member_json["last_commit_lsn"] = p.replication_idx_;
-                member_json["last_applied_lsn"] = p.last_applied_idx_;
+                member_json["last_append_lsn"] = p.replication_idx_;
+                member_json["last_commit_lsn"] = p.last_applied_idx_;
                 break;
             }
         }
@@ -613,8 +613,8 @@ void HttpManager::get_pg_quorum(const Pistache::Rest::Request& request, Pistache
             member_j["id"] = boost::uuids::to_string(peer.id);
             member_j["name"] = peer.name;
             member_j["can_vote"] = peer.can_vote;
+            member_j["last_append_lsn"] = peer.last_append_lsn;
             member_j["last_commit_lsn"] = peer.last_commit_lsn;
-            member_j["last_applied_lsn"] = peer.last_applied_lsn;
             member_j["last_succ_resp_us"] = peer.last_succ_resp_us;
             j["members"].push_back(member_j);
         }
