@@ -88,9 +88,10 @@ struct PGInfo {
 struct peer_info {
     peer_id_t id;
     std::string name;
-    uint64_t last_commit_lsn{0}; // last commit lsn from this peer
+    uint64_t last_commit_lsn{0}; // last replicated log index (legacy field name)
     uint64_t last_succ_resp_us{0};
     bool can_vote = true;
+    uint64_t last_applied_lsn{0}; // last log index applied to the state machine; 0 means unknown for a remote peer
 };
 
 struct pg_state {
@@ -148,9 +149,10 @@ struct PGStats {
         uint32_t i = 0ul;
         for (auto const& m : members) {
             if (i++ > 0) { members_str += ", "; };
-            members_str +=
-                fmt::format("member-{}: id={}, name={}, last_commit_lsn={}, last_succ_resp_us={}, can_vote={}", i,
-                            boost::uuids::to_string(m.id), m.name, m.last_commit_lsn, m.last_succ_resp_us, m.can_vote);
+            members_str += fmt::format(
+                "member-{}: id={}, name={}, last_commit_lsn={}, last_applied_lsn={}, last_succ_resp_us={}, can_vote={}",
+                i, boost::uuids::to_string(m.id), m.name, m.last_commit_lsn, m.last_applied_lsn, m.last_succ_resp_us,
+                m.can_vote);
         }
 
         return fmt::format(

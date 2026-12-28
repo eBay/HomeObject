@@ -81,6 +81,17 @@ $ conan install --build missing <path_to_homeobject>
 $ conan build <path_to_homeobject>
 ```
 
+## PG replication status
+
+`PGStats::members`, `GET /api/v1/pg?pg_id=<id>` and `GET /api/v1/pg_quorum?pg_id=<id>` report
+per-peer `last_applied_lsn` separately from `last_commit_lsn`. The latter still reports the last
+replicated log index; `last_applied_lsn` is the last log index applied to the peer's state machine.
+A remote `last_applied_lsn` of `0` means unknown, for example during a rolling upgrade. If a peer
+has no status entry, `/api/v1/pg` omits both LSN fields, while `/api/v1/pg_quorum` reports `0`.
+Follower apply reporting does not change write acknowledgements.
+
+HomeObject 4.5.0 changes the C++ `peer_info` layout. Rebuild C++ consumers against the new package.
+
 ## HTTP blob diagnostics
 
 The HomeStore backend exposes `GET /api/v1/blob?shard_id=<id>&blob_id=<id>` on the application's

@@ -1113,6 +1113,7 @@ void HSHomeObject::HS_PG::get_peer_info(std::vector< peer_info >& members) const
             if (r.id_ == m.id) {
                 peer.can_vote = r.can_vote;
                 peer.last_commit_lsn = r.replication_idx_;
+                peer.last_applied_lsn = r.last_applied_idx_;
                 peer.last_succ_resp_us = r.last_succ_resp_us_;
                 break;
             }

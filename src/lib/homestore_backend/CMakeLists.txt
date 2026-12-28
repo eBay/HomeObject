@@ -64,6 +64,8 @@ target_link_libraries(homestore_test_pg PUBLIC homeobject_homestore ${COMMON_TES
 add_test(NAME HomestoreTestPg COMMAND homestore_test_pg --executor immediate --config_path ./
         --override_config homestore_config.consensus.snapshot_freq_distance:0
         --override_config homestore_config.consensus.max_grpc_message_size:138412032)
+add_test(NAME HomestoreTestPgReplicationStatus COMMAND homestore_test_pg --executor immediate --config_path ./
+        --enable_http=true --gtest_filter=HomeObjectFixture.PGReplicationStatus)
 
 add_executable(homestore_test_shard)
 target_sources(homestore_test_shard PRIVATE $<TARGET_OBJECTS:homestore_tests_shard>)
@@ -197,6 +199,7 @@ add_test(NAME HomestoreTestScrubber COMMAND homestore_test_scrubber -csv error -
 
 # All tests share disk, port, and shared-memory resources, so run them serially to avoid parallel conflicts.
 set_tests_properties(
+    HomestoreTestPgReplicationStatus
     HomestoreTestBlob
     HomestoreTestBlobHttpChecksumBypass
     HomestoreTestBlobHttpInvalidRequest

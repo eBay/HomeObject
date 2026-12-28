@@ -1,6 +1,9 @@
 #include "homeobj_fixture.hpp"
+#include "homeobj_fixture_http.hpp"
 #include <homestore/replication_service.hpp>
+#include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <future>
 
 TEST_F(HomeObjectFixture, PGStatsTest) {
@@ -47,6 +50,55 @@ TEST_F(HomeObjectFixture, PGStatsTest) {
 
     auto stats = _obj_inst->get_stats();
     LOGINFO("HomeObj stats={}", stats.to_string());
+}
+
+TEST_F(HomeObjectFixture, PGReplicationStatus) {
+    if (!SISL_OPTIONS["enable_http"].as< bool >()) { GTEST_SKIP() << "Requires --enable_http=true"; }
+
+    const pg_id_t pg_id{1};
+    create_pg(pg_id);
+    create_shard(pg_id, 64 * Mi, "shard meta");
+    if (g_helper->replica_num() != 0) return;
+
+    auto* pg = _obj_inst->get_hs_pg(pg_id);
+    ASSERT_NE(pg, nullptr);
+    const auto commit_lsn = pg->repl_dev_->get_last_commit_lsn();
+    ASSERT_GT(commit_lsn, 0);
+    const auto applied = [target = static_cast< uint64_t >(commit_lsn)](const peer_info& peer) {
+        return peer.last_applied_lsn >= target;
+    };
+    const auto num_members = g_helper->members().size();
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    PGStats stats;
+    for (;;) {
+        stats.members.clear();
+        ASSERT_TRUE(_obj_inst->pg_manager()->get_stats(pg_id, stats));
+        if (stats.members.size() == num_members && std::all_of(stats.members.begin(), stats.members.end(), applied)) {
+            break;
+        }
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << stats.to_string();
+        std::this_thread::sleep_for(100ms);
+    }
+
+    HttpHelper http("127.0.0.1", 5000 + g_helper->replica_num());
+    auto check_members = [&](const nlohmann::json& members) {
+        ASSERT_EQ(members.size(), num_members);
+        for (const auto& peer : stats.members) {
+            const auto id = boost::uuids::to_string(peer.id);
+            const auto member =
+                std::find_if(members.begin(), members.end(), [&](const auto& m) { return m.at("id") == id; });
+            ASSERT_NE(member, members.end()) << id;
+            EXPECT_EQ(member->at("last_applied_lsn"), peer.last_applied_lsn) << id;
+            EXPECT_EQ(member->at("last_commit_lsn"), peer.last_commit_lsn) << id;
+        }
+    };
+    const auto pg_response = http.get(fmt::format("/api/v1/pg?pg_id={}", pg_id));
+    ASSERT_EQ(pg_response.code(), Pistache::Http::Code::Ok);
+    check_members(nlohmann::json::parse(pg_response.body()).at("pg").at("members"));
+
+    const auto quorum_response = http.get(fmt::format("/api/v1/pg_quorum?pg_id={}", pg_id));
+    ASSERT_EQ(quorum_response.code(), Pistache::Http::Code::Ok);
+    check_members(nlohmann::json::parse(quorum_response.body()).at("members"));
 }
 
 TEST_F(HomeObjectFixture, PGExceedSpaceTest) {
