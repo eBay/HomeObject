@@ -345,6 +345,8 @@ TEST_F(HomeObjectFixture, RestartFollowerDuringBaselineResyncUsingGracefulShutdo
         // SyncPoint2, verify intermediate status during replacement
         g_helper->sync();
         // ASSERT_TRUE(verify_start_replace_member_result(pg_id, task_id, out_member_id, in_member_id));
+        // Match the barrier inside restart() before waiting for the new member's verification.
+        g_helper->sync();
     }
     // SyncPoint3, after new member restart
     g_helper->sync();
@@ -1189,7 +1191,7 @@ int main(int argc, char* argv[]) {
     // TODO: handle overflow for the sum of two uint8_t
     auto total_replicas = SISL_OPTIONS["replicas"].as< uint8_t >() + SISL_OPTIONS["spare_replicas"].as< uint8_t >();
     g_helper->setup(total_replicas);
-    auto ret = RUN_ALL_TESTS();
+    auto ret = g_helper->run_tests();
     g_helper->teardown();
     return ret;
 }

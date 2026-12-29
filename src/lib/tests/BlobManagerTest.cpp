@@ -36,7 +36,10 @@ TEST_F(TestFixture, BasicBlobTests) {
                 our_calls.push_back(
                     homeobj_->blob_manager()
                         ->put(i, Blob{sisl::io_blob_safe(512u, 512u), "test_blob", 0ul}, tid)
-                        .deferValue([](auto const& e) { EXPECT_EQ(BlobErrorCode::UNKNOWN_SHARD, e.error().code); }));
+                        .deferValue([](auto const& e) {
+                            ASSERT_FALSE(!!e);
+                            EXPECT_EQ(BlobErrorCode::UNKNOWN_SHARD, e.error().code);
+                        }));
                 LOGINFO("Calling to put blob, shard {}", _shard_1.id);
                 our_calls.push_back(
                     homeobj_->blob_manager()
@@ -52,7 +55,7 @@ TEST_F(TestFixture, BasicBlobTests) {
                         ->put(_shard_2.id, Blob{sisl::io_blob_safe(8 * Ki, 512u), "test_blob_2", 4 * Mi}, tid)
                         .deferValue([](auto const& e) { EXPECT_TRUE(!!e); }));
                 our_calls.push_back(homeobj_->blob_manager()->del(i, _blob_id, tid).deferValue([](auto const& e) {
-                    EXPECT_FALSE(!!e);
+                    ASSERT_FALSE(!!e);
                     EXPECT_EQ(BlobErrorCode::UNKNOWN_SHARD, e.error().getCode());
                 }));
                 LOGINFO("Calling to Deleting blob, shard {}, blobID {}", _shard_1.id, (i - _shard_2.id));
@@ -79,7 +82,7 @@ TEST_F(TestFixture, BasicBlobTests) {
     for (auto& t : t_v)
         t.join();
     folly::collectAll(calls).via(folly::getGlobalCPUExecutor()).get();
-    EXPECT_TRUE(homeobj_->shard_manager()->seal_shard(_shard_1.id).get());
+    ASSERT_TRUE(homeobj_->shard_manager()->seal_shard(_shard_1.id).get());
     auto tid = homeobject::generateRandomTraceId();
     auto p_e = homeobj_->blob_manager()
                    ->put(_shard_1.id, Blob{sisl::io_blob_safe(4 * Ki, 512u), "test_blob", 4 * Mi}, tid)
@@ -88,10 +91,10 @@ TEST_F(TestFixture, BasicBlobTests) {
     EXPECT_EQ(BlobErrorCode::SEALED_SHARD, p_e.error().getCode());
 
     // BLOB exists
-    EXPECT_TRUE(homeobj_->blob_manager()->get(_shard_1.id, _blob_id).get());
+    ASSERT_TRUE(homeobj_->blob_manager()->get(_shard_1.id, _blob_id).get());
 
     // BLOB is deleted
-    EXPECT_TRUE(homeobj_->blob_manager()->del(_shard_1.id, _blob_id, tid).get());
+    ASSERT_TRUE(homeobj_->blob_manager()->del(_shard_1.id, _blob_id, tid).get());
 
     // BLOB is now unknown
     auto g_e = homeobj_->blob_manager()->get(_shard_1.id, _blob_id).get();
