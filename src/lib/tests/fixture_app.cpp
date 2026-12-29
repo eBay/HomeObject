@@ -47,7 +47,7 @@ void TestFixture::SetUp() {
 
     auto tid = homeobject::generateRandomTraceId();
     LOGDEBUG("Setup Pg, trace_id={}", tid);
-    EXPECT_TRUE(homeobj_->pg_manager()->create_pg(std::move(info), tid).get());
+    ASSERT_TRUE(homeobj_->pg_manager()->create_pg(std::move(info), tid).get());
 
     LOGDEBUG("Setup Shards, trace_id={}", tid);
     auto s_e = homeobj_->shard_manager()->create_shard(_pg_id, Mi, "shard meta", tid).get();
@@ -67,15 +67,14 @@ void TestFixture::SetUp() {
     auto o_e = homeobj_->blob_manager()
                    ->put(_shard_1.id, homeobject::Blob{sisl::io_blob_safe(4 * Ki, 512u), "test_blob", 4 * Mi}, tid)
                    .get();
-    EXPECT_TRUE(!!o_e);
-    o_e.then([this](auto&& b) mutable { _blob_id = std::move(b); });
+    ASSERT_TRUE(!!o_e);
+    _blob_id = o_e.value();
 
     g_e = homeobj_->blob_manager()->get(_shard_1.id, _blob_id, 0, 0, tid).get();
-    EXPECT_TRUE(!!g_e);
-    g_e.then([](auto&& blob) {
-        EXPECT_STREQ(blob.user_key.c_str(), "test_blob");
-        EXPECT_EQ(blob.object_off, 4 * Mi);
-    });
+    ASSERT_TRUE(!!g_e);
+    const auto& blob = g_e.value();
+    EXPECT_STREQ(blob.user_key.c_str(), "test_blob");
+    EXPECT_EQ(blob.object_off, 4 * Mi);
 
     // cover the memory version of get_stats
     // homestore version has a dedicated test for this.

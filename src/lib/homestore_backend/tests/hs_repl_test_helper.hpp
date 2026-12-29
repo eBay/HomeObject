@@ -17,10 +17,18 @@
  */
 
 #pragma once
-#include <mutex>
+#include <algorithm>
+#include <array>
+#include <bitset>
 #include <condition_variable>
+#include <cstdio>
+#include <limits>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <set>
+#include <vector>
+#include <gtest/gtest.h>
 #include <boost/process.hpp>
 #include <boost/asio.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
@@ -49,13 +57,24 @@ using namespace homeobject;
 namespace test_common {
 
 class HSReplTestHelper {
+    static constexpr size_t k_replica_slots = std::numeric_limits< uint8_t >::max() + 1;
+
+    struct AssertionFailure {
+        bool recorded{false};
+        uint64_t sync_point{0};
+        int line{0};
+        char file[256]{};
+        char message[512]{};
+    };
+
+    using FailureList = std::vector< std::pair< uint8_t, AssertionFailure > >;
+
 protected:
     struct IPCData {
-        void sync(uint64_t sync_point, uint32_t max_count) {
-            static constexpr auto k_sync_timeout = std::chrono::minutes(30);
+        FailureList sync(uint64_t sync_point, uint32_t max_count, uint8_t replica, AssertionFailure const& failure) {
             std::unique_lock lg(mtx_);
-            LOGINFO("=== Syncing: replica={}(total {}), sync_point_num={} ===", homeobject_replica_count_, max_count,
-                    sync_point);
+            publish_failure(replica, sync_point, failure);
+            LOGINFO("=== Syncing: replica={}(total {}), sync_point_num={} ===", replica, max_count, sync_point);
             ++homeobject_replica_count_;
             if (homeobject_replica_count_ == max_count) {
                 sync_point_num_ = sync_point;
@@ -68,6 +87,29 @@ protected:
                     cv_.wait_for(lg, k_sync_timeout, [this, sync_point]() { return sync_point_num_ == sync_point; });
                 RELEASE_ASSERT(ok, "sync timed out after 30min at sync_point={}, a replica likely crashed", sync_point);
             }
+            return collect_failures(failures_, max_count);
+        }
+
+        FailureList finish_test(uint64_t sync_point, uint32_t max_count, uint8_t replica,
+                                AssertionFailure const& failure) {
+            std::unique_lock lg(mtx_);
+            publish_failure(replica, sync_point, failure);
+            const auto generation = finished_tests_;
+            finished_.set(replica);
+            if (finished_.count() == max_count) {
+                // Keep the completed results available while replicas start the next test.
+                completed_failures_.swap(failures_);
+                failures_.fill({});
+                finished_.reset();
+                ++finished_tests_;
+                cv_.notify_all();
+            } else {
+                const auto ok = cv_.wait_for(lg, k_sync_timeout, [this, generation]() {
+                    return finished_tests_ != generation;
+                });
+                RELEASE_ASSERT(ok, "timed out waiting for all replicas to finish test at sync_point={}", sync_point);
+            }
+            return collect_failures(completed_failures_, max_count);
         }
 
         void set_uint64_id(uint64_t input_uint64_id) {
@@ -90,6 +132,25 @@ protected:
         }
 
     private:
+        static constexpr auto k_sync_timeout = std::chrono::minutes(30);
+        using FailureSlots = std::array< AssertionFailure, k_replica_slots >;
+
+        void publish_failure(uint8_t replica, uint64_t sync_point, AssertionFailure const& failure) {
+            auto& slot = failures_[replica];
+            if (failure.recorded && !slot.recorded) {
+                slot = failure;
+                slot.sync_point = sync_point;
+            }
+        }
+
+        static FailureList collect_failures(FailureSlots const& slots, uint32_t max_count) {
+            FailureList failures;
+            for (uint32_t i{0}; i < max_count; ++i) {
+                if (slots[i].recorded) { failures.emplace_back(i, slots[i]); }
+            }
+            return failures;
+        }
+
         bip::interprocess_mutex mtx_;
         bip::interprocess_condition cv_;
         uint8_t homeobject_replica_count_{0};
@@ -100,6 +161,66 @@ protected:
 
         // the nth synchronization point, that is how many times different replicas have synced
         uint64_t sync_point_num_{UINT64_MAX};
+        FailureSlots failures_{};
+        FailureSlots completed_failures_{};
+        std::bitset< k_replica_slots > finished_{};
+        uint64_t finished_tests_{0};
+    };
+
+private:
+    class FailureListener : public testing::EmptyTestEventListener {
+    public:
+        explicit FailureListener(HSReplTestHelper& helper) : helper_{helper} {}
+
+        void OnTestStart(testing::TestInfo const& info) override {
+            std::lock_guard lock(mutex_);
+            first_failure_ = {};
+            reported_.reset();
+            test_name_ = fmt::format("{}.{}", info.test_suite_name(), info.name());
+        }
+
+        void OnTestPartResult(testing::TestPartResult const& result) override {
+            if (!result.failed()) return;
+            std::lock_guard lock(mutex_);
+            if (first_failure_.recorded) return;
+            first_failure_.recorded = true;
+            first_failure_.line = result.line_number();
+            std::snprintf(first_failure_.file, sizeof(first_failure_.file), "%s",
+                          result.file_name() ? result.file_name() : "<unknown>");
+            std::snprintf(first_failure_.message, sizeof(first_failure_.message), "%s", result.message());
+        }
+
+        void OnTestEnd(testing::TestInfo const&) override {
+            // This is after the most-derived fixture's TearDown(), not the barrier at its entry.
+            const auto failures = helper_.ipc_data_->finish_test(
+                helper_.sync_point_num, helper_.total_replicas_nums_, helper_.replica_num_, local_failure());
+            report_new_failures(failures);
+            if (helper_.replica_num_ == 0 &&
+                std::any_of(failures.begin(), failures.end(), [](auto const& entry) { return entry.first != 0; })) {
+                ADD_FAILURE() << test_name_ << " failed on another replica; see the replica failure logs";
+            }
+        }
+
+        AssertionFailure local_failure() {
+            std::lock_guard lock(mutex_);
+            return first_failure_;
+        }
+
+        void report_new_failures(FailureList const& failures) {
+            for (auto const& [replica, failure] : failures) {
+                if (replica == helper_.replica_num_ || reported_.test(replica)) continue;
+                reported_.set(replica);
+                LOGERROR("{}: replica {} reported failure at sync point {} ({}:{}): {}", test_name_, replica,
+                         failure.sync_point, failure.file, failure.line, failure.message);
+            }
+        }
+
+    private:
+        HSReplTestHelper& helper_;
+        std::mutex mutex_;
+        AssertionFailure first_failure_{};
+        std::bitset< k_replica_slots > reported_{};
+        std::string test_name_;
     };
 
 public:
@@ -383,9 +504,23 @@ public:
     std::string name() const { return name_; }
     std::string test_name() const { return test_name_; }
 
+    int run_tests() {
+        auto& listeners = testing::UnitTest::GetInstance()->listeners();
+        failure_listener_ = new FailureListener(*this);
+        listeners.Append(failure_listener_);
+        const auto result = RUN_ALL_TESTS();
+        delete listeners.Release(failure_listener_);
+        failure_listener_ = nullptr;
+        return result;
+    }
+
     void teardown() { sisl::GrpcAsyncClientWorker::shutdown_all(); }
 
-    void sync() { ipc_data_->sync(sync_point_num++, total_replicas_nums_); }
+    void sync() {
+        const auto failures =
+            ipc_data_->sync(sync_point_num++, total_replicas_nums_, replica_num_, failure_listener_->local_failure());
+        failure_listener_->report_new_failures(failures);
+    }
 
     // Bump sync point to avoid interference across different test cases
     void bump_sync_point_and_sync() {
@@ -523,6 +658,7 @@ private:
     std::map< peer_id_t, uint32_t > members_;
     peer_id_t my_replica_id_;
     IPCData* ipc_data_;
+    FailureListener* failure_listener_{nullptr};
 
     std::shared_ptr< TestReplApplication > app;
 };
