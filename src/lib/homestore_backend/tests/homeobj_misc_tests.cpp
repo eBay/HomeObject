@@ -1,5 +1,6 @@
 #include "homeobj_fixture.hpp"
 #include "generated/resync_blob_data_generated.h"
+#include <folly/ScopeGuard.h>
 #include <homestore/replication_service.hpp>
 #include <homestore/blkdata_service.hpp>
 
@@ -222,6 +223,10 @@ TEST_F(HomeObjectFixture, PGBlobIteratorBatchResendPrefetchFrontier) {
     ASSERT_NE(pg, nullptr);
     auto pg_iter =
         std::make_shared< HSHomeObject::PGBlobIterator >(*_obj_inst, pg->pg_info_.replica_set_uuid, shard.create_lsn);
+    // The batch only waits for the reads it consumes.
+    SCOPE_EXIT {
+        pg_iter->stop();
+    };
     auto const shard_seq_num = HSHomeObject::get_sequence_num_from_shard_id(shard.id);
     ASSERT_TRUE(pg_iter->update_cursor(objId(shard_seq_num, 0)));
     ASSERT_TRUE(pg_iter->generate_shard_blob_list());
