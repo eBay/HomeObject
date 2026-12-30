@@ -1,3 +1,5 @@
+#include <folly/ScopeGuard.h>
+
 #include "homeobj_fixture.hpp"
 
 TEST_F(HomeObjectFixture, BasicGC) {
@@ -764,6 +766,12 @@ void HomeObjectFixture::EmergentGC(bool with_crash_recovery) {
 }
 
 TEST_F(HomeObjectFixture, GCTaskPbaChunkCheck) {
+    const auto old_limit = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
+    HS_BACKEND_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.gc_max_outstanding_blobs_per_task = 1; });
+    SCOPE_EXIT {
+        HS_BACKEND_SETTINGS_FACTORY().modifiable_settings(
+            [old_limit](auto& s) { s.gc_max_outstanding_blobs_per_task = old_limit; });
+    };
     const pg_id_t pg_id = 1;
     const auto num_blobs = 10;
 
@@ -847,6 +855,111 @@ TEST_F(HomeObjectFixture, GCTaskPbaChunkCheck) {
 
     ASSERT_TRUE(gc_mgr->submit_gc_task(task_priority::normal, cur_chunk).get())
         << "normal gc should succeed after restoring correct blob pba";
+}
+
+TEST_F(HomeObjectFixture, GCCopyFailureReleasesSlot) {
+    const auto old_limit = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
+    HS_BACKEND_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.gc_max_outstanding_blobs_per_task = 1; });
+    SCOPE_EXIT {
+        HS_BACKEND_SETTINGS_FACTORY().modifiable_settings(
+            [old_limit](auto& s) { s.gc_max_outstanding_blobs_per_task = old_limit; });
+    };
+    if (!HS_BACKEND_DYNAMIC_CONFIG(enable_gc) || !HS_BACKEND_DYNAMIC_CONFIG(gc_enable_read_verify)) {
+        GTEST_SKIP() << "This test requires GC and read verification";
+    }
+
+    const pg_id_t pg_id = 1;
+    const uint64_t num_blobs = 12;
+    create_pg(pg_id);
+    const auto shard = create_shard(pg_id, 64 * Mi, "shard meta");
+    std::map< pg_id_t, std::vector< shard_id_t > > pg_shards{{pg_id, {shard.id}}};
+    std::map< pg_id_t, blob_id_t > pg_blob_id{{pg_id, 0}};
+    put_blobs(pg_shards, num_blobs, pg_blob_id);
+
+    auto pg = _obj_inst->get_hs_pg(pg_id);
+    ASSERT_NE(pg, nullptr);
+    auto pbas = _obj_inst->get_blob_from_index_table(pg->index_table_, shard.id, 0);
+    ASSERT_TRUE(pbas);
+    auto& data_service = homestore::data_service();
+    const auto size = pbas.value().blk_count() * data_service.get_blk_size();
+    sisl::io_blob_safe buffer(size, data_service.get_blk_size());
+    sisl::sg_list sgs;
+    sgs.size = size;
+    sgs.iovs.emplace_back(iovec{.iov_base = buffer.bytes(), .iov_len = size});
+    ASSERT_FALSE(data_service.async_read(pbas.value(), sgs, size).get());
+    buffer.bytes()[0] ^= 0xff;
+    ASSERT_FALSE(data_service.async_write(sgs, pbas.value()).get());
+
+    auto chunk = _obj_inst->get_shard_p_chunk_id(shard.id);
+    ASSERT_TRUE(chunk);
+    auto mgr = _obj_inst->gc_manager();
+#ifdef _PRERELEASE
+    struct CopyGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        uint32_t admitted{0};
+        bool at_index{false};
+        bool released{false};
+    };
+    auto gate = std::make_shared< CopyGate >();
+    set_callback_flip("gc_blob_copy_admitted", [gate]() {
+        std::lock_guard lock(gate->mutex);
+        ++gate->admitted;
+        gate->cv.notify_all();
+    }, num_blobs);
+    set_callback_flip("pause_gc_blob_copy_before_index", [gate]() {
+        std::unique_lock lock(gate->mutex);
+        gate->at_index = true;
+        gate->cv.notify_all();
+        gate->cv.wait(lock, [&]() { return gate->released; });
+    });
+    SCOPE_EXIT {
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->released = true;
+            gate->cv.notify_all();
+        }
+        remove_flip("gc_blob_copy_admitted");
+        remove_flip("pause_gc_blob_copy_before_index");
+    };
+#endif
+    auto failed_gc = mgr->submit_gc_task(task_priority::emergent, *chunk);
+#ifdef _PRERELEASE
+    {
+        std::unique_lock lock(gate->mutex);
+        EXPECT_TRUE(gate->cv.wait_for(lock, 10s, [&]() { return gate->at_index; }));
+        EXPECT_FALSE(gate->cv.wait_for(lock, 100ms, [&]() { return gate->admitted > 2; }))
+            << "The next copy must wait for the current copy's GC index update";
+        EXPECT_EQ(gate->admitted, 2u) << "The failed first copy must release its slot";
+        gate->released = true;
+        gate->cv.notify_all();
+    }
+#endif
+    EXPECT_FALSE(std::move(failed_gc).get());
+#ifdef _PRERELEASE
+    {
+        std::lock_guard lock(gate->mutex);
+        EXPECT_EQ(gate->admitted, num_blobs);
+    }
+#endif
+
+    auto vchunk = _obj_inst->chunk_selector()->get_extend_vchunk(*chunk);
+    auto actor = mgr->get_pdev_gc_actor(vchunk->get_pdev_id());
+    homestore::BtreeQueryRequest< BlobRouteByChunkKey > query{
+        homestore::BtreeKeyRange< BlobRouteByChunkKey >{
+            BlobRouteByChunkKey{BlobRouteByChunk{0, 0, 0}}, true,
+            BlobRouteByChunkKey{BlobRouteByChunk{std::numeric_limits< chunk_id_t >::max(),
+                                               std::numeric_limits< shard_id_t >::max(),
+                                               std::numeric_limits< blob_id_t >::max()}},
+            true}};
+    std::vector< std::pair< BlobRouteByChunkKey, BlobRouteValue > > copied;
+    ASSERT_EQ(actor->m_index_table->query(query, copied), homestore::btree_status_t::success);
+    EXPECT_EQ(copied.size(), num_blobs - 1) << "Other blobs must finish despite the first copy failing";
+
+    buffer.bytes()[0] ^= 0xff;
+    ASSERT_FALSE(data_service.async_write(sgs, pbas.value()).get());
+    EXPECT_TRUE(mgr->submit_gc_task(task_priority::emergent, *chunk).get());
+    verify_get_blob(pg_shards, num_blobs);
 }
 
 // ===================================================================================================
