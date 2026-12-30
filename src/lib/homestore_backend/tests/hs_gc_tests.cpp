@@ -859,7 +859,7 @@ TEST_F(HomeObjectFixture, GCTaskPbaChunkCheck) {
 
 TEST_F(HomeObjectFixture, GCCopyFailureReleasesSlot) {
     const auto old_limit = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
-    HS_BACKEND_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.gc_max_outstanding_blobs_per_task = 1; });
+    HS_BACKEND_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.gc_max_outstanding_blobs_per_task = 0; });
     SCOPE_EXIT {
         HS_BACKEND_SETTINGS_FACTORY().modifiable_settings(
             [old_limit](auto& s) { s.gc_max_outstanding_blobs_per_task = old_limit; });
@@ -930,7 +930,7 @@ TEST_F(HomeObjectFixture, GCCopyFailureReleasesSlot) {
         EXPECT_TRUE(gate->cv.wait_for(lock, 10s, [&]() { return gate->at_index; }));
         EXPECT_FALSE(gate->cv.wait_for(lock, 100ms, [&]() { return gate->admitted > 2; }))
             << "The next copy must wait for the current copy's GC index update";
-        EXPECT_EQ(gate->admitted, 2u) << "The failed first copy must release its slot";
+        EXPECT_EQ(gate->admitted, 2u) << "A zero limit must use one slot, which the failed first copy must release";
         gate->released = true;
         gate->cv.notify_all();
     }
@@ -961,6 +961,90 @@ TEST_F(HomeObjectFixture, GCCopyFailureReleasesSlot) {
     EXPECT_TRUE(mgr->submit_gc_task(task_priority::emergent, *chunk).get());
     verify_get_blob(pg_shards, num_blobs);
 }
+
+#ifdef _PRERELEASE
+TEST_F(HomeObjectFixture, GCCopyLimitIsPerTask) {
+    constexpr uint16_t copy_limit = 2;
+    constexpr uint32_t num_blobs = 4;
+    if (!HS_BACKEND_DYNAMIC_CONFIG(enable_gc) || HS_BACKEND_DYNAMIC_CONFIG(reserved_chunk_num_per_pdev_for_egc) < 2 ||
+        SISL_OPTIONS["chunks_per_pg"].as< uint64_t >() < 2) {
+        GTEST_SKIP() << "This test requires GC, two eGC workers per pdev, and two chunks in a PG";
+    }
+
+    const auto old_limit = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
+    HS_BACKEND_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.gc_max_outstanding_blobs_per_task = copy_limit; });
+    SCOPE_EXIT {
+        HS_BACKEND_SETTINGS_FACTORY().modifiable_settings(
+            [old_limit](auto& s) { s.gc_max_outstanding_blobs_per_task = old_limit; });
+    };
+
+    constexpr pg_id_t pg_id = 1;
+    create_pg(pg_id);
+    const auto first_shard = create_shard(pg_id, 64 * Mi, "shard 1");
+    const auto second_shard = create_shard(pg_id, 64 * Mi, "shard 2");
+    std::map< pg_id_t, std::vector< shard_id_t > > pg_shards{{pg_id, {first_shard.id, second_shard.id}}};
+    std::map< pg_id_t, blob_id_t > pg_blob_id{{pg_id, 0}};
+    put_blobs(pg_shards, num_blobs, pg_blob_id);
+
+    const auto first_chunk = _obj_inst->get_shard_p_chunk_id(first_shard.id);
+    const auto second_chunk = _obj_inst->get_shard_p_chunk_id(second_shard.id);
+    ASSERT_TRUE(first_chunk);
+    ASSERT_TRUE(second_chunk);
+    ASSERT_NE(*first_chunk, *second_chunk);
+    const auto selector = _obj_inst->chunk_selector();
+    ASSERT_EQ(selector->get_extend_vchunk(*first_chunk)->get_pdev_id(),
+              selector->get_extend_vchunk(*second_chunk)->get_pdev_id());
+
+    struct CopyGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::map< std::thread::id, uint32_t > admitted;
+        bool released{false};
+    };
+    auto gate = std::make_shared< CopyGate >();
+    set_callback_flip("gc_blob_copy_admitted", [gate]() {
+        std::lock_guard lock(gate->mutex);
+        // Each concurrent task submits copies from a separate GC worker.
+        ++gate->admitted[std::this_thread::get_id()];
+        gate->cv.notify_all();
+    }, 2 * num_blobs);
+    set_callback_flip("pause_gc_blob_copy_before_index", [gate]() {
+        std::unique_lock lock(gate->mutex);
+        gate->cv.wait(lock, [&]() { return gate->released; });
+    }, 2 * num_blobs);
+    const auto release = [gate]() {
+        std::lock_guard lock(gate->mutex);
+        gate->released = true;
+        gate->cv.notify_all();
+    };
+    SCOPE_EXIT {
+        release();
+        remove_flip("gc_blob_copy_admitted");
+        remove_flip("pause_gc_blob_copy_before_index");
+    };
+
+    auto mgr = _obj_inst->gc_manager();
+    auto first_gc = mgr->submit_gc_task(task_priority::emergent, *first_chunk);
+    auto second_gc = mgr->submit_gc_task(task_priority::emergent, *second_chunk);
+    {
+        std::unique_lock lock(gate->mutex);
+        EXPECT_TRUE(gate->cv.wait_for(lock, 10s, [&]() {
+            return gate->admitted.size() == 2 &&
+                std::ranges::all_of(gate->admitted, [](const auto& entry) { return entry.second >= copy_limit; });
+        })) << "Both tasks on this pdev must fill their own copy slots";
+        EXPECT_FALSE(gate->cv.wait_for(lock, 100ms, [&]() {
+            return std::ranges::any_of(gate->admitted, [](const auto& entry) { return entry.second > copy_limit; });
+        })) << "Neither task may admit another copy while its slots are still occupied";
+    }
+
+    release();
+    EXPECT_TRUE(std::move(first_gc).get());
+    EXPECT_TRUE(std::move(second_gc).get());
+    std::lock_guard lock(gate->mutex);
+    EXPECT_EQ(gate->admitted.size(), 2u);
+    for (const auto& [worker, count] : gate->admitted) { EXPECT_EQ(count, num_blobs) << worker; }
+}
+#endif
 
 // ===================================================================================================
 // StalePChunkRouteAfterGC: CREATE_SHARD stale pchunk race (GC / shard-blob route

@@ -1065,8 +1065,11 @@ bool GCManager::pdev_gc_actor::copy_valid_data(
 
     auto pg_index_table = m_hs_home_object->get_hs_pg(pg_id)->index_table_;
     const auto blk_size = data_service.get_blk_size();
-    const auto max_outstanding = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
-    RELEASE_ASSERT(max_outstanding > 0, "gc_max_outstanding_blobs_per_task must be positive");
+    auto max_outstanding = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
+    if (max_outstanding == 0) {
+        GCLOGW(task_id, pg_id, NO_SHARD_ID, "gc_max_outstanding_blobs_per_task=0 is invalid; using 1");
+        max_outstanding = 1;
+    }
     auto copy_concurrency_slots = std::make_shared< std::counting_semaphore<> >(max_outstanding);
 
     for (const auto& shard_id : shards) {

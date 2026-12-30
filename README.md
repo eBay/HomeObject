@@ -125,10 +125,10 @@ when the replica is not ready for traffic, as long as the local index and data a
 ## GC blob copy concurrency
 
 `hs_backend_config.gc_max_outstanding_blobs_per_task` limits the number of in-flight blob copies
-per normal GC or eGC task. The default is `4`, and the value must be positive. A slot is acquired
-before allocating the blob buffer and released after the read, verification, write and GC index
-update complete, including failure paths. Each completion allows the next blob to be submitted;
-the task still waits for all submitted copies before checking their results.
+per normal GC or eGC task. The default is `4`. A value of `0` logs a warning and uses `1`.
+A slot is acquired before allocating the blob buffer and released after the read, verification,
+write and GC index update complete, including failure paths. Each completion allows the next blob
+to be submitted; the task still waits for all submitted copies before checking their results.
 
 This is a per-task limit, not a per-device IO or bandwidth limit. Concurrent GC tasks each have
 their own allowance; index scans and checkpoint flushes are not covered.

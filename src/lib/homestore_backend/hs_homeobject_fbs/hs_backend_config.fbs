@@ -84,7 +84,7 @@ table HSBackendSettings {
     // Best-effort coalescing window and retry delay for GC-triggered tombstone hints.
     gc_tombstone_refresh_interval_sec: uint32 = 300;
 
-    // Maximum concurrent blob copies per normal GC or eGC task; must be positive.
+    // Maximum concurrent blob copies per normal GC or eGC task; zero is treated as one.
     gc_max_outstanding_blobs_per_task: uint16 = 4;
 
 }
