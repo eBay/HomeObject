@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <new>
 #include <queue>
+#include <semaphore>
 #include <stdexcept>
 #include <folly/ScopeGuard.h>
 
@@ -1064,6 +1065,12 @@ bool GCManager::pdev_gc_actor::copy_valid_data(
 
     auto pg_index_table = m_hs_home_object->get_hs_pg(pg_id)->index_table_;
     const auto blk_size = data_service.get_blk_size();
+    auto max_outstanding = HS_BACKEND_DYNAMIC_CONFIG(gc_max_outstanding_blobs_per_task);
+    if (max_outstanding == 0) {
+        GCLOGW(task_id, pg_id, NO_SHARD_ID, "gc_max_outstanding_blobs_per_task=0 is invalid; using 1");
+        max_outstanding = 1;
+    }
+    auto copy_concurrency_slots = std::make_shared< std::counting_semaphore<> >(max_outstanding);
 
     for (const auto& shard_id : shards) {
         std::vector< std::pair< BlobRouteKey, BlobRouteValue > > valid_blob_indexes;
@@ -1145,7 +1152,12 @@ bool GCManager::pdev_gc_actor::copy_valid_data(
 
         // copy all the valid blobs in the shard from move_from_chunk to move_to_chunk
         std::vector< folly::Future< bool > > futs;
+        futs.reserve(valid_blob_indexes.size());
         for (const auto& [k, v] : valid_blob_indexes) {
+            copy_concurrency_slots->acquire();
+#ifdef _PRERELEASE
+            iomgr_flip::instance()->callback_flip("gc_blob_copy_admitted");
+#endif
             // k is shard_id + blob_id, v is multiblk id
             auto pba = v.pbas();
             auto total_size = pba.blk_count() * blk_size;
@@ -1219,6 +1231,9 @@ bool GCManager::pdev_gc_actor::copy_valid_data(
 
                                 homestore::BtreeSinglePutRequest put_req{
                                     &key, &value, homestore::btree_put_type::INSERT, &existing_value};
+#ifdef _PRERELEASE
+                                iomgr_flip::instance()->callback_flip("pause_gc_blob_copy_before_index");
+#endif
                                 auto status = m_index_table->put(put_req);
                                 if (status != homestore::btree_status_t::success) {
                                     GCLOGE(task_id, pg_id, shard_id,
@@ -1242,7 +1257,8 @@ bool GCManager::pdev_gc_actor::copy_valid_data(
 
                                 return true;
                             });
-                    })));
+                    })
+                    .ensure([copy_concurrency_slots]() { copy_concurrency_slots->release(); })));
         }
 
         const auto succeed_copying_shard =

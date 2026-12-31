@@ -122,6 +122,17 @@ failures still return HTTP 500 in debug mode; missing shards/blobs return HTTP 4
 parameters return HTTP 400; and a shutting-down replica returns HTTP 503. Debug reads may proceed
 when the replica is not ready for traffic, as long as the local index and data are readable.
 
+## GC blob copy concurrency
+
+`hs_backend_config.gc_max_outstanding_blobs_per_task` limits the number of in-flight blob copies
+per normal GC or eGC task. The default is `4`. A value of `0` logs a warning and uses `1`.
+A slot is acquired before allocating the blob buffer and released after the read, verification,
+write and GC index update complete, including failure paths. Each completion allows the next blob
+to be submitted; the task still waits for all submitted copies before checking their results.
+
+This is a per-task limit, not a per-device IO or bandwidth limit. Concurrent GC tasks each have
+their own allowance; index scans and checkpoint flushes are not covered.
+
 ## Contributing to This Project
 We welcome contributions. If you find any bugs, potential flaws and edge cases, improvements, new feature suggestions or
 discussions, please submit issues or pull requests.
